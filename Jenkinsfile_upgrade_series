@@ -152,7 +152,12 @@ pipeline {
                                 // the series on that verdict, not just the build result.
                                 def v = evaluatePath(path, target)
                                 echo ">>> ${path.label}: build ${path.result}, verdict ${v} (${path.url})"
-                                if (v != 'PASSED') {
+                                if (path.parsed == null && path.result == 'SUCCESS') {
+                                    // Console not readable controller-side (getRawBuild not approved): the
+                                    // Report stage reads it via curl and fails the series then if it must.
+                                    // unstable() here would leave the build yellow even on a PASSED report.
+                                    echo ">>> ${path.label}: verdict deferred to the Report stage"
+                                } else if (v != 'PASSED') {
                                     unstable("${path.label}: ${v} (build ${path.result})")
                                 }
                             }
@@ -387,7 +392,7 @@ def buildReport(List paths, String target) {
                     if (parsed == null) {
                         def text = fetchConsole(path.url, "console_${i + 1}.txt")
                         if (text != null) {
-                            parsed = parseConsole(new StringReader(text))
+                            parsed = parseConsole(text)
                         }
                     }
                     if (parsed == null) {
@@ -487,8 +492,11 @@ def fetchConsole(String buildUrl, String file) {
 // Phases follow the downstream Jenkinsfile's own markers; tool lines are the gsi_query_upgrade Checks output
 // ("INFO [action] passed with N warning(s)", "WARNING|ERROR [action] msg", "action: N failure(s)"), container
 // errors are sequoia's "Error occurred on container - image:[args]" (+ "expected error occurred" for expect_error).
+// source is a Reader (the streamed log from parseRun) or the String fetchConsole downloaded. A String is split
+// rather than read through eachLine: the sandbox rejects DefaultGroovyMethods.eachLine(Reader, Closure) unless an
+// admin approves it, while String.split is allowed, so the downloaded-console fallback works with no approval.
 @NonCPS
-def parseConsole(Reader reader) {
+def parseConsole(source) {
     def phase = 'setup'
     def actions = [:]          // "phase|action" -> [phase, action, passed, warnings (set), errors (set), failed]
     def containers = []        // [phase, image, action, expected, usage, detail]
@@ -509,9 +517,8 @@ def parseConsole(Reader reader) {
     def toolLine = ~/(\d{4}-\d\d-\d\d \d\d:\d\d:\d\d,\d+) (INFO|WARNING|ERROR) \[([a-z_]+)\] (.*)/
     def failureLine = ~/\b([a-z_]+): (\d+) failure\(s\)/
     def containerLine = ~/Error occurred on container - ([^:\[]+(?::[^:\[]+)?):\[(.*?)\]?$/
-    // Stream the log line by line (the downstream console can be hundreds of MB): never hold the whole
-    // log, nor a split-out array of all its lines, in memory at once.
-    reader.eachLine { raw ->
+    // Called once per log line; a return inside it skips to the next line.
+    def handleLine = { raw ->
         def line = raw.replace('\r', '')
         if (line.contains('>>> Starting Couchbase deployment')) {
             phase = 'install'
@@ -636,6 +643,15 @@ def parseConsole(Reader reader) {
                 lastContainer = null
             }
         }
+    }
+    if (source instanceof String) {
+        // Downloaded fallback, already capped by consoleWithinLimit (FALLBACK_MAX_MB)
+        for (raw in source.split('\n')) {
+            handleLine(raw)
+        }
+    } else {
+        // Streamed log (can be hundreds of MB): read line by line, never holding the whole log in memory
+        source.eachLine(handleLine)
     }
     def list = []
     for (a in actions.values()) {
