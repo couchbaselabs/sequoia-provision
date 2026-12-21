@@ -450,6 +450,16 @@ series then runs a single path and ignores `UPGRADE_SOURCE_VERSIONS`.
   point `POST_UPGRADE_TEST_FILE` at a test that does not depend on that baseline.
 - With `START_EAGLE_EYE`, eagle eye is restarted right before the upgrade.
 
+### Skipping the post-upgrade test (`SKIP_POST_UPGRADE_PHASE`)
+
+Set `SKIP_POST_UPGRADE_PHASE` to stop after `upgrade.sh`: `POST_UPGRADE_TEST_FILE` is not run (`provider.yaml` is
+still refreshed with the post-upgrade membership). Both jobs take it. Combined with `SKIP_PRE_UPGRADE_SETUP_PHASE`
+the run is just the upgrade of the existing cluster, and the series judges each path on the upgrade alone (the
+cluster reached the target version on every node).
+
+If the pre-upgrade test did run, its background workload containers are left running, since the post-upgrade test
+is what normally removes them.
+
 ### Extra test environment (`TEST_ENV`)
 
 The upgrade job and the upgrade-series job take an optional `TEST_ENV` parameter: a YAML or JSON map of

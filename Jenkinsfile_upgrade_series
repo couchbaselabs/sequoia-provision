@@ -38,6 +38,8 @@ pipeline {
                                   'runs a single path (upgrade.sh, then POST_UPGRADE_TEST_FILE) with no install and no ' +
                                   'pre-upgrade test. UPGRADE_SOURCE_VERSIONS, SOURCE_RELEASE_LINES and EXCLUDE_SOURCE_VERSIONS ' +
                                   'are ignored; the source version is read from the cluster. See the downstream job parameter.')
+        booleanParam(name: 'SKIP_POST_UPGRADE_PHASE', defaultValue: false,
+                     description: 'Every path stops after upgrade.sh (POST_UPGRADE_TEST_FILE is not run). See the downstream job parameter.')
         choice(name: 'UPGRADE_MODE', choices: ['online', 'offline'], description: 'Upgrade mode for every path')
         choice(name: 'UPGRADE_DEPTH', choices: ['full', 'quick'],
                description: 'Test depth for every path. full: everything. quick: skips plasma holes, BHIVE churn/recall, the post-upgrade rebalances and the long query suite (setup, upgrade and post-upgrade validations only)')
@@ -119,6 +121,7 @@ pipeline {
                                     string(name: 'COMPONENT', value: params.COMPONENT),
                                     booleanParam(name: 'SKIP_INSTALL', value: skipPreUpgrade),
                                     booleanParam(name: 'SKIP_PRE_UPGRADE_SETUP_PHASE', value: skipPreUpgrade),
+                                    booleanParam(name: 'SKIP_POST_UPGRADE_PHASE', value: params.SKIP_POST_UPGRADE_PHASE),
                                     string(name: 'CB_VERSION', value: src.version),
                                     string(name: 'CB_BUILD', value: src.build),
                                     string(name: 'CB_INSTALL_URL', value: ''),
@@ -349,7 +352,7 @@ def testEnvHas(String key, String val) {
 // runs on an agent, still resolves it via the curl fallback. The parsed data is cached on the path so the
 // Report stage does not read the log twice.
 def evaluatePath(Map path, String target) {
-    def report = [result: path.result, source: path.source, target: target, readError: '']
+    def report = [result: path.result, source: path.source, target: target, readError: '', noTests: noTestsRun()]
     if (path.run && path.result == 'SUCCESS') {
         def parsed = parseRun(path.run)
         if (parsed != null) {
@@ -373,7 +376,7 @@ def buildReport(List paths, String target) {
             for (int i = 0; i < paths.size(); i++) {
                 def path = paths[i]
                 def report = [label: path.label, source: path.source, target: target, result: path.result,
-                              url: path.url, readError: '']
+                              url: path.url, readError: '', noTests: noTestsRun()]
                 if (path.run) {
                     // Reuse what the launch loop already parsed; otherwise stream the log from Jenkins, and
                     // only then fall back to the downloaded consoleText file.
@@ -772,8 +775,14 @@ def verdict(Map r) {
             return 'FAILED'
         }
     }
-    // No tool output at all: sequoia LOG_LEVEL below 2 hides container output, so nothing was verified
-    return r.actions ? 'PASSED' : 'UNKNOWN'
+    // No tool output at all: sequoia LOG_LEVEL below 2 hides container output, so nothing was verified. When both
+    // test phases were skipped on purpose the path is the upgrade alone, judged by upgradeProblems above.
+    return (r.actions || r.noTests) ? 'PASSED' : 'UNKNOWN'
+}
+
+// Both sequoia runs skipped (SKIP_PRE_UPGRADE_SETUP_PHASE + SKIP_POST_UPGRADE_PHASE): a path is only the upgrade
+def noTestsRun() {
+    return params.SKIP_PRE_UPGRADE_SETUP_PHASE && params.SKIP_POST_UPGRADE_PHASE
 }
 
 @NonCPS
@@ -828,7 +837,8 @@ def renderHtml(List reports, String target, Map meta) {
             continue
         }
         if (!r.actions) {
-            h.append("<p>No tool check output in the console (sequoia LOG_LEVEL must be 2 or higher).</p>\n")
+            h.append(r.noTests ? "<p>Upgrade only: the pre- and post-upgrade tests were skipped.</p>\n" :
+                                 "<p>No tool check output in the console (sequoia LOG_LEVEL must be 2 or higher).</p>\n")
         }
         def u = r.upgrade ?: [:]
         h.append("<p><b>Versions:</b> ${esc(u.before ? versions(u.before) : r.source)} &rarr; ")

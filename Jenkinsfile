@@ -27,6 +27,11 @@ pipeline {
                                   'earlier deploy). The source version is read from the cluster (CB_VERSION/CB_BUILD are ignored). ' +
                                   'No pre-upgrade workload runs during the upgrade, and post-upgrade validations compare against ' +
                                   'whatever baseline the last pre-upgrade run on this client captured.')
+        booleanParam(name: 'SKIP_POST_UPGRADE_PHASE', defaultValue: false,
+                     description: 'Stop after upgrade.sh: POST_UPGRADE_TEST_FILE is not run. The pre-upgrade test leaves its ' +
+                                  'background workload containers running for the post-upgrade test to remove, so when the ' +
+                                  'pre-upgrade test ran they are left running. With SKIP_PRE_UPGRADE_SETUP_PHASE the run is ' +
+                                  'just the upgrade of the existing cluster.')
         string(name: 'UPGRADE_CB_VERSION', defaultValue: '', description: 'Couchbase version to upgrade to')
         string(name: 'UPGRADE_CB_BUILD', defaultValue: '', description: 'Couchbase build number to upgrade to')
         string(name: 'UPGRADE_CB_INSTALL_URL', defaultValue: '', description: 'Optional install URL for the upgrade version (overrides version/build)')
@@ -194,6 +199,9 @@ pipeline {
                                   'It is written by deploy.sh; run the pipeline once without this flag to build the cluster.'
                         }
                         echo ">>> SKIP_PRE_UPGRADE_SETUP_PHASE: upgrading the existing cluster (no install, no pre-upgrade test)"
+                    }
+                    if (params.SKIP_POST_UPGRADE_PHASE && params.UPGRADE_MODE == 'none') {
+                        error 'SKIP_POST_UPGRADE_PHASE needs UPGRADE_MODE online or offline (there is no post-upgrade phase otherwise)'
                     }
 
                     // Shared by deploy.sh and upgrade.sh (which freshly installs spare and swapped-out nodes)
@@ -561,7 +569,15 @@ pipeline {
                         }
                         echo ">>> Upgrade completed; refreshing provider file with post-upgrade membership"
                         sh "cp /root/sequoia-provision/provider.yaml /opt/godev/src/github.com/couchbaselabs/sequoia/providers/file/provider.yml"
-                        runSequoiaWith(params.POST_UPGRADE_TEST_FILE, params.UPGRADE_CB_VERSION, true, params.SKIP_CLEANUP, params.SKIP_TEARDOWN)
+                        if (params.SKIP_POST_UPGRADE_PHASE) {
+                            echo ">>> Skipping the post-upgrade test (${params.POST_UPGRADE_TEST_FILE}): SKIP_POST_UPGRADE_PHASE"
+                            if (!skipPreUpgrade) {
+                                echo ">>> NOTE: the pre-upgrade test's background workload containers are still running " +
+                                     "(the post-upgrade test normally removes them)"
+                            }
+                        } else {
+                            runSequoiaWith(params.POST_UPGRADE_TEST_FILE, params.UPGRADE_CB_VERSION, true, params.SKIP_CLEANUP, params.SKIP_TEARDOWN)
+                        }
                     }
                 }
             }
