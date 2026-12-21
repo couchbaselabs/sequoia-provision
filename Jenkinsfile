@@ -20,6 +20,13 @@ pipeline {
 
         choice(name: 'UPGRADE_MODE', choices: ['none', 'online', 'offline'],
                description: 'none: just run TEST_FILE. online: rolling swap rebalance through a spare host (UPGRADE_SPARE_HOSTS, or the pool host outside the cluster). offline: in place one node at a time (stop, dpkg -i, start, wait until healthy), in the same order as online. With online/offline, TEST_FILE is the pre-upgrade test (CB_VERSION/CB_BUILD), e.g. tests/upgrade/gsi_query/test_gsi_query_pre_upgrade.yml -scope tests/upgrade/gsi_query/scope_gsi_query_upgrade.yml, and must finish within DURATION; then upgrade.sh runs and POST_UPGRADE_TEST_FILE runs with -skip_setup.')
+        booleanParam(name: 'SKIP_PRE_UPGRADE_SETUP_PHASE', defaultValue: false,
+                     description: 'Upgrade the cluster that is already running instead of building one: skips the install and ' +
+                                  'the pre-upgrade test (TEST_FILE), so the run is upgrade.sh then POST_UPGRADE_TEST_FILE. Needs ' +
+                                  'UPGRADE_MODE online/offline and the provider.yaml of that cluster on the client (left by its ' +
+                                  'earlier deploy). The source version is read from the cluster (CB_VERSION/CB_BUILD are ignored). ' +
+                                  'No pre-upgrade workload runs during the upgrade, and post-upgrade validations compare against ' +
+                                  'whatever baseline the last pre-upgrade run on this client captured.')
         string(name: 'UPGRADE_CB_VERSION', defaultValue: '', description: 'Couchbase version to upgrade to')
         string(name: 'UPGRADE_CB_BUILD', defaultValue: '', description: 'Couchbase build number to upgrade to')
         string(name: 'UPGRADE_CB_INSTALL_URL', defaultValue: '', description: 'Optional install URL for the upgrade version (overrides version/build)')
@@ -175,6 +182,19 @@ pipeline {
                         (!params.UPGRADE_CB_VERSION?.trim() || !(params.UPGRADE_CB_BUILD?.trim() || params.UPGRADE_CB_INSTALL_URL?.trim()))) {
                         error "UPGRADE_CB_VERSION and UPGRADE_CB_BUILD (or UPGRADE_CB_INSTALL_URL) are required for UPGRADE_MODE=${params.UPGRADE_MODE}"
                     }
+                    // Upgrade an existing cluster: no install, no pre-upgrade test; upgrade.sh works from the
+                    // provider.yaml the cluster's earlier deploy left on this client.
+                    def skipPreUpgrade = params.SKIP_PRE_UPGRADE_SETUP_PHASE
+                    if (skipPreUpgrade) {
+                        if (params.UPGRADE_MODE == 'none') {
+                            error 'SKIP_PRE_UPGRADE_SETUP_PHASE needs UPGRADE_MODE online or offline (there is nothing else to run)'
+                        }
+                        if (sh(returnStatus: true, script: 'grep -qE "^[0-9]+[.][0-9]+[.][0-9]+[.][0-9]+" /root/sequoia-provision/provider.yaml') != 0) {
+                            error 'SKIP_PRE_UPGRADE_SETUP_PHASE: /root/sequoia-provision/provider.yaml on this client lists no hosts. ' +
+                                  'It is written by deploy.sh; run the pipeline once without this flag to build the cluster.'
+                        }
+                        echo ">>> SKIP_PRE_UPGRADE_SETUP_PHASE: upgrading the existing cluster (no install, no pre-upgrade test)"
+                    }
 
                     // Shared by deploy.sh and upgrade.sh (which freshly installs spare and swapped-out nodes)
                     def provisionCreds = [
@@ -187,7 +207,9 @@ pipeline {
                     ]
 
                     withCredentials(provisionCreds) {
-                        if (!params.SKIP_INSTALL) {
+                        if (skipPreUpgrade) {
+                            echo ">>> Skipping deploy/install step: SKIP_PRE_UPGRADE_SETUP_PHASE upgrades the existing cluster"
+                        } else if (!params.SKIP_INSTALL) {
                             echo ">>> Starting Couchbase deployment..."
                             dir('/root/sequoia-provision') {
                                 sh """
@@ -260,6 +282,14 @@ pipeline {
                         echo ">>> DOCKER_CREDS_ID not set - reusing existing login at ${dockerCfgDir}"
                     }
 
+                    // The version the cluster runs before the upgrade (UPGRADE_SOURCE_VERSION for the test YAMLs).
+                    // An existing cluster's comes from its own REST API, not from CB_VERSION.
+                    def sourceVersion = params.CB_VERSION
+                    if (skipPreUpgrade) {
+                        sourceVersion = existingClusterVersion()
+                        currentBuild.description = "Existing cluster: ${sourceVersion} | Component: ${params.COMPONENT} | VM: ${env.VM_NAME} | IP: ${env.SLAVE_IP}"
+                    }
+
                     // An upgrade run's pre and post tests must each run exactly once (a second cycle would redo the
                     // capture or repeat the post-upgrade rebalances), so REPEAT only applies when UPGRADE_MODE=none.
                     def repeat = params.UPGRADE_MODE == 'none' ? params.REPEAT : '0'
@@ -283,7 +313,7 @@ pipeline {
                             // template. Other test knobs (e.g. ENABLE_SHARD_AFFINITY) are supplied via TEST_ENV (appended below).
                             withEnv(["DOCKER_CONFIG=${dockerCfgDir}", "UPGRADE_MODE=${params.UPGRADE_MODE}",
                                      "UPGRADE_DEPTH=${params.UPGRADE_DEPTH ?: 'full'}",
-                                     "UPGRADE_SOURCE_VERSION=${params.CB_VERSION}"] + testEnv) {
+                                     "UPGRADE_SOURCE_VERSION=${sourceVersion}"] + testEnv) {
                                 sh """
                                     ./sequoia \
                                         -client ${env.SLAVE_IP}:2375 \
@@ -319,6 +349,7 @@ pipeline {
                     // deploy.sh writes the pool's master_node=true host first into provider.yaml, and
                     // sequoia treats the first entry as its orchestrator (lib/template.go Orchestrator),
                     // so that IP is the cluster identity both jobs agree on.
+                    def startEagleEye = null
                     if (params.START_EAGLE_EYE) {
                         // Deliberately not a build parameter: the same requests carry the
                         // jenkins_qe_infra_user credentials, and curl applies them to whatever host
@@ -447,13 +478,12 @@ pipeline {
                             '''
                         }
 
-                        def startEagleEye = {
+                        startEagleEye = { int delayMins ->
                             // ./sequoia holds this stage for the whole DURATION, so eagle eye cannot
                             // simply follow it. Both run as parallel branches on this node, and this
                             // one waits so parsing starts once the cluster is genuinely under load.
-                            // 0 starts eagle eye immediately, for short runs that would
-                            // otherwise finish before the delay is over.
-                            def delayMins = 5
+                            // 0 starts eagle eye immediately (an existing cluster about to be
+                            // upgraded, or a run too short for the delay).
                             if (delayMins > 0) {
                                 echo ">>> Eagle eye starts ${delayMins} minute(s) after the test"
                                 sleep(time: delayMins, unit: 'MINUTES')
@@ -477,10 +507,18 @@ pipeline {
                                 currentBuild.result = 'UNSTABLE'
                             }
                         }
+                    }
 
+                    if (skipPreUpgrade) {
+                        // No pre-upgrade test to run alongside: eagle eye starts now, before the upgrade
+                        echo ">>> Skipping the pre-upgrade test (${params.TEST_FILE}): SKIP_PRE_UPGRADE_SETUP_PHASE"
+                        if (startEagleEye != null) {
+                            startEagleEye(0)
+                        }
+                    } else if (startEagleEye != null) {
                         def branches = [:]
                         branches['sequoia'] = runSequoia
-                        branches['eagle-eye'] = startEagleEye
+                        branches['eagle-eye'] = { startEagleEye(5) }
                         // failFast aborts the eagle eye branch if the test dies during the delay,
                         // so nothing is pointed at a cluster that is no longer running a test. It
                         // cannot fire the other way: startEagleEye swallows its own failures.
@@ -529,6 +567,42 @@ pipeline {
             }
         }
     }
+}
+
+// Version (x.y.z) the existing cluster runs, for SKIP_PRE_UPGRADE_SETUP_PHASE: read from /pools/default on the first
+// provider.yaml host (the cluster master, as for upgrade.sh), with upgrade.sh's REST defaults. A mixed cluster (an
+// earlier upgrade stopped halfway) reports its lowest version; a cluster already on the target is refused.
+def existingClusterVersion() {
+    def out = ''
+    try {
+        out = sh(returnStdout: true, script: '''#!/bin/bash
+            set -eo pipefail
+            MASTER=$(grep -m1 -E '^[0-9]+[.][0-9]+[.][0-9]+[.][0-9]+' /root/sequoia-provision/provider.yaml | tr -d '[:space:]')
+            echo ">>> Reading the existing cluster's version from $MASTER" >&2
+            curl -sS -f --connect-timeout 15 --max-time 60 -u "Administrator:${CB_REST_PASSWORD:-password}" \
+                "http://$MASTER:8091/pools/default" \
+                | jq -r '.nodes[] | select(.clusterMembership == "active") | .version' \
+                | sed -E 's/-(enterprise|community|columnar)$//' | sort -uV
+        ''').trim()
+    } catch (Exception e) {
+        error "SKIP_PRE_UPGRADE_SETUP_PHASE: cannot read the cluster version from the first host in provider.yaml " +
+              "(${e.message}). Is the cluster up, and is provider.yaml from this cluster?"
+    }
+    def versions = out ? out.split('\n') : []
+    if (versions.length == 0) {
+        error 'SKIP_PRE_UPGRADE_SETUP_PHASE: the cluster reports no active nodes'
+    }
+    echo ">>> Existing cluster versions: ${versions.join(', ')}"
+    if (versions.length > 1) {
+        echo ">>> WARNING: mixed-version cluster; using the lowest (${versions[0]}) as the source version"
+    }
+    def version = versions[0].split('-')[0]
+    def target = params.UPGRADE_CB_VERSION.trim()
+    if (versions.length == 1 && version == target &&
+        (!params.UPGRADE_CB_BUILD?.trim() || versions[0] == "${target}-${params.UPGRADE_CB_BUILD.trim()}")) {
+        error "SKIP_PRE_UPGRADE_SETUP_PHASE: the cluster is already on ${versions[0]}, the upgrade target"
+    }
+    return version
 }
 
 // Parse TEST_ENV (a YAML or JSON map of extra KEY: value environment for the test YAMLs) into a list of

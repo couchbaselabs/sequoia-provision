@@ -5,7 +5,9 @@
 // 7.6.12-6501 -> 8.5.0, then 8.0.0-3777 -> 8.5.0.
 // UPGRADE_SOURCE_VERSIONS defaults to ALL: every GA minor version of SOURCE_RELEASE_LINES (7.2, 7.6, 8.0), listed at
 // run time from the releases server by list_source_versions.sh (one path per version, so ALL is many hours).
-// ALL_LATEST_MINOR_VERSIONS is the quick first run: only the newest GA version of each of those lines (today 7.2.9, 7.6.12, 8.0.3).
+// ALL_LATEST_MINOR_VERSIONS is the quick first run: only the newest GA version of each of those lines (today 7.2.9, 7.6.13, 8.0.4).
+// SKIP_PRE_UPGRADE_SETUP_PHASE instead runs one path that upgrades the cluster already on COMPONENT (no install,
+// no pre-upgrade test).
 pipeline {
     agent none
 
@@ -31,6 +33,11 @@ pipeline {
                description: 'Versions to leave out of the list above, e.g. "7.2.0, 7.6.0"')
         string(name: 'RELEASES_URL', defaultValue: 'http://172.23.126.166/builds/releases',
                description: 'Releases server the GA versions and their build numbers are read from')
+        booleanParam(name: 'SKIP_PRE_UPGRADE_SETUP_PHASE', defaultValue: false,
+                     description: 'Upgrade the cluster already running on COMPONENT instead of installing each source version: ' +
+                                  'runs a single path (upgrade.sh, then POST_UPGRADE_TEST_FILE) with no install and no ' +
+                                  'pre-upgrade test. UPGRADE_SOURCE_VERSIONS, SOURCE_RELEASE_LINES and EXCLUDE_SOURCE_VERSIONS ' +
+                                  'are ignored; the source version is read from the cluster. See the downstream job parameter.')
         choice(name: 'UPGRADE_MODE', choices: ['online', 'offline'], description: 'Upgrade mode for every path')
         choice(name: 'UPGRADE_DEPTH', choices: ['full', 'quick'],
                description: 'Test depth for every path. full: everything. quick: skips plasma holes, BHIVE churn/recall, the post-upgrade rebalances and the long query suite (setup, upgrade and post-upgrade validations only)')
@@ -68,7 +75,16 @@ pipeline {
         stage('Upgrade paths') {
             steps {
                 script {
-                    def sources = resolveSources()
+                    // An existing cluster is one path from whatever it runs now: nothing to list or install
+                    def skipPreUpgrade = params.SKIP_PRE_UPGRADE_SETUP_PHASE
+                    def sources = []
+                    if (skipPreUpgrade) {
+                        echo '>>> SKIP_PRE_UPGRADE_SETUP_PHASE: one path upgrading the existing cluster ' +
+                             '(UPGRADE_SOURCE_VERSIONS is ignored; the source version is read from the cluster)'
+                        sources << [version: '', build: '', label: 'existing cluster']
+                    } else {
+                        sources = resolveSources()
+                    }
                     if (!params.UPGRADE_CB_VERSION?.trim() || !(params.UPGRADE_CB_BUILD?.trim() || params.UPGRADE_CB_INSTALL_URL?.trim())) {
                         error 'UPGRADE_CB_VERSION and UPGRADE_CB_BUILD (or UPGRADE_CB_INSTALL_URL) are required'
                     }
@@ -88,7 +104,9 @@ pipeline {
 
                     def paths = []
                     for (int i = 0; i < sources.size(); i++) {
-                        paths << [label: "${sources[i].label} -> ${target}", source: sources[i].label, result: 'NOT_RUN',
+                        // source '' = unknown up front (existing cluster): the report skips the before-version check
+                        paths << [label: "${sources[i].label} -> ${target}", source: skipPreUpgrade ? '' : sources[i].label,
+                                  result: 'NOT_RUN',
                                   url: '', run: null]
                     }
                     try {
@@ -99,7 +117,8 @@ pipeline {
                                 echo ">>> Upgrade path ${i + 1}/${sources.size()}: ${path.label} (${params.UPGRADE_MODE})"
                                 def b = build(job: params.DOWNSTREAM_JOB, wait: true, propagate: false, parameters: [
                                     string(name: 'COMPONENT', value: params.COMPONENT),
-                                    booleanParam(name: 'SKIP_INSTALL', value: false),
+                                    booleanParam(name: 'SKIP_INSTALL', value: skipPreUpgrade),
+                                    booleanParam(name: 'SKIP_PRE_UPGRADE_SETUP_PHASE', value: skipPreUpgrade),
                                     string(name: 'CB_VERSION', value: src.version),
                                     string(name: 'CB_BUILD', value: src.build),
                                     string(name: 'CB_INSTALL_URL', value: ''),
@@ -710,7 +729,7 @@ def upgradeProblems(Map r) {
     }
     def wrongBefore = [:]      // version -> hosts
     for (m in u.before) {
-        if (m.version != r.source) {
+        if (r.source && m.version != r.source) {
             wrongBefore[m.version] = (wrongBefore[m.version] ?: []) + [m.host]
         }
     }

@@ -433,6 +433,23 @@ In Jenkins, set `UPGRADE_MODE` (`online`/`offline`), `UPGRADE_CB_VERSION`, `UPGR
 `UPGRADE_SPARE_HOSTS` (online) and `POST_UPGRADE_TEST_FILE`. `TEST_FILE` then runs as the pre-upgrade test
 (it must finish within `DURATION`), `upgrade.sh` runs, and `POST_UPGRADE_TEST_FILE` runs with `-skip_setup`.
 
+### Upgrading an existing cluster (`SKIP_PRE_UPGRADE_SETUP_PHASE`)
+
+Set `SKIP_PRE_UPGRADE_SETUP_PHASE` to upgrade the cluster that is already running on the component instead
+of building one: the install and the pre-upgrade test (`TEST_FILE`) are skipped, so the run is just
+`upgrade.sh` and then `POST_UPGRADE_TEST_FILE`. Both the upgrade job and the upgrade series take it; the
+series then runs a single path and ignores `UPGRADE_SOURCE_VERSIONS`.
+
+- `upgrade.sh` works from `/root/sequoia-provision/provider.yaml` on the client, which the cluster's earlier
+  `deploy.sh` (or upgrade) left there. The build fails up front if it lists no hosts.
+- The source version is read from the cluster (`/pools/default` on the first provider host), not from
+  `CB_VERSION`/`CB_BUILD`, and exported as `UPGRADE_SOURCE_VERSION`. A cluster already on the target is refused;
+  a mixed-version cluster uses its lowest version.
+- No pre-upgrade workload runs during the upgrade, and the post-upgrade validations compare against whatever
+  baseline the last pre-upgrade run on that client captured. If the cluster never ran the pre-upgrade test,
+  point `POST_UPGRADE_TEST_FILE` at a test that does not depend on that baseline.
+- With `START_EAGLE_EYE`, eagle eye is restarted right before the upgrade.
+
 ### Extra test environment (`TEST_ENV`)
 
 The upgrade job and the upgrade-series job take an optional `TEST_ENV` parameter: a YAML or JSON map of
