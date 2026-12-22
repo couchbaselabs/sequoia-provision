@@ -433,6 +433,33 @@ In Jenkins, set `UPGRADE_MODE` (`online`/`offline`), `UPGRADE_CB_VERSION`, `UPGR
 `UPGRADE_SPARE_HOSTS` (online) and `POST_UPGRADE_TEST_FILE`. `TEST_FILE` then runs as the pre-upgrade test
 (it must finish within `DURATION`), `upgrade.sh` runs, and `POST_UPGRADE_TEST_FILE` runs with `-skip_setup`.
 
+### Upgrading an existing cluster (`SKIP_PRE_UPGRADE_SETUP_PHASE`)
+
+Set `SKIP_PRE_UPGRADE_SETUP_PHASE` to upgrade the cluster that is already running on the component instead
+of building one: the install and the pre-upgrade test (`TEST_FILE`) are skipped, so the run is just
+`upgrade.sh` and then `POST_UPGRADE_TEST_FILE`. Both the upgrade job and the upgrade series take it; the
+series then runs a single path and ignores `UPGRADE_SOURCE_VERSIONS`.
+
+- `upgrade.sh` works from `/root/sequoia-provision/provider.yaml` on the client, which the cluster's earlier
+  `deploy.sh` (or upgrade) left there. The build fails up front if it lists no hosts.
+- The source version is read from the cluster (`/pools/default` on the first provider host), not from
+  `CB_VERSION`/`CB_BUILD`, and exported as `UPGRADE_SOURCE_VERSION`. A cluster already on the target is refused;
+  a mixed-version cluster uses its lowest version.
+- No pre-upgrade workload runs during the upgrade, and the post-upgrade validations compare against whatever
+  baseline the last pre-upgrade run on that client captured. If the cluster never ran the pre-upgrade test,
+  point `POST_UPGRADE_TEST_FILE` at a test that does not depend on that baseline.
+- With `START_EAGLE_EYE`, eagle eye is restarted right before the upgrade.
+
+### Skipping the post-upgrade test (`SKIP_POST_UPGRADE_PHASE`)
+
+Set `SKIP_POST_UPGRADE_PHASE` to stop after `upgrade.sh`: `POST_UPGRADE_TEST_FILE` is not run (`provider.yaml` is
+still refreshed with the post-upgrade membership). Both jobs take it. Combined with `SKIP_PRE_UPGRADE_SETUP_PHASE`
+the run is just the upgrade of the existing cluster, and the series judges each path on the upgrade alone (the
+cluster reached the target version on every node).
+
+If the pre-upgrade test did run, its background workload containers are left running, since the post-upgrade test
+is what normally removes them.
+
 ### Extra test environment (`TEST_ENV`)
 
 The upgrade job and the upgrade-series job take an optional `TEST_ENV` parameter: a YAML or JSON map of
@@ -452,7 +479,8 @@ one next to the test that introduces it. For example, GSI shard affinity (online
 gates. Keys must be valid environment-variable names, and pipeline-managed variables — `UPGRADE_MODE`,
 `UPGRADE_DEPTH`, `UPGRADE_SOURCE_VERSION`, and the `UPGRADE_CB_*` / `UPGRADE_SPARE_HOSTS` /
 `UPGRADE_SWAP_SEED` set — are rejected (use their own parameters). A malformed `TEST_ENV` fails the build
-up front.
+up front. The pipelines parse it themselves (no Jenkins plugin needed): one `KEY: value` per line, with
+optional quotes and `#` comments, or a flat JSON object. Nested maps and lists are rejected.
 
 ### Upgrade series (`Jenkinsfile_upgrade_series`)
 

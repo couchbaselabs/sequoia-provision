@@ -20,6 +20,18 @@ pipeline {
 
         choice(name: 'UPGRADE_MODE', choices: ['none', 'online', 'offline'],
                description: 'none: just run TEST_FILE. online: rolling swap rebalance through a spare host (UPGRADE_SPARE_HOSTS, or the pool host outside the cluster). offline: in place one node at a time (stop, dpkg -i, start, wait until healthy), in the same order as online. With online/offline, TEST_FILE is the pre-upgrade test (CB_VERSION/CB_BUILD), e.g. tests/upgrade/gsi_query/test_gsi_query_pre_upgrade.yml -scope tests/upgrade/gsi_query/scope_gsi_query_upgrade.yml, and must finish within DURATION; then upgrade.sh runs and POST_UPGRADE_TEST_FILE runs with -skip_setup.')
+        booleanParam(name: 'SKIP_PRE_UPGRADE_SETUP_PHASE', defaultValue: false,
+                     description: 'Upgrade the cluster that is already running instead of building one: skips the install and ' +
+                                  'the pre-upgrade test (TEST_FILE), so the run is upgrade.sh then POST_UPGRADE_TEST_FILE. Needs ' +
+                                  'UPGRADE_MODE online/offline and the provider.yaml of that cluster on the client (left by its ' +
+                                  'earlier deploy). The source version is read from the cluster (CB_VERSION/CB_BUILD are ignored). ' +
+                                  'No pre-upgrade workload runs during the upgrade, and post-upgrade validations compare against ' +
+                                  'whatever baseline the last pre-upgrade run on this client captured.')
+        booleanParam(name: 'SKIP_POST_UPGRADE_PHASE', defaultValue: false,
+                     description: 'Stop after upgrade.sh: POST_UPGRADE_TEST_FILE is not run. The pre-upgrade test leaves its ' +
+                                  'background workload containers running for the post-upgrade test to remove, so when the ' +
+                                  'pre-upgrade test ran they are left running. With SKIP_PRE_UPGRADE_SETUP_PHASE the run is ' +
+                                  'just the upgrade of the existing cluster.')
         string(name: 'UPGRADE_CB_VERSION', defaultValue: '', description: 'Couchbase version to upgrade to')
         string(name: 'UPGRADE_CB_BUILD', defaultValue: '', description: 'Couchbase build number to upgrade to')
         string(name: 'UPGRADE_CB_INSTALL_URL', defaultValue: '', description: 'Optional install URL for the upgrade version (overrides version/build)')
@@ -175,6 +187,22 @@ pipeline {
                         (!params.UPGRADE_CB_VERSION?.trim() || !(params.UPGRADE_CB_BUILD?.trim() || params.UPGRADE_CB_INSTALL_URL?.trim()))) {
                         error "UPGRADE_CB_VERSION and UPGRADE_CB_BUILD (or UPGRADE_CB_INSTALL_URL) are required for UPGRADE_MODE=${params.UPGRADE_MODE}"
                     }
+                    // Upgrade an existing cluster: no install, no pre-upgrade test; upgrade.sh works from the
+                    // provider.yaml the cluster's earlier deploy left on this client.
+                    def skipPreUpgrade = params.SKIP_PRE_UPGRADE_SETUP_PHASE
+                    if (skipPreUpgrade) {
+                        if (params.UPGRADE_MODE == 'none') {
+                            error 'SKIP_PRE_UPGRADE_SETUP_PHASE needs UPGRADE_MODE online or offline (there is nothing else to run)'
+                        }
+                        if (sh(returnStatus: true, script: 'grep -qE "^[0-9]+[.][0-9]+[.][0-9]+[.][0-9]+" /root/sequoia-provision/provider.yaml') != 0) {
+                            error 'SKIP_PRE_UPGRADE_SETUP_PHASE: /root/sequoia-provision/provider.yaml on this client lists no hosts. ' +
+                                  'It is written by deploy.sh; run the pipeline once without this flag to build the cluster.'
+                        }
+                        echo ">>> SKIP_PRE_UPGRADE_SETUP_PHASE: upgrading the existing cluster (no install, no pre-upgrade test)"
+                    }
+                    if (params.SKIP_POST_UPGRADE_PHASE && params.UPGRADE_MODE == 'none') {
+                        error 'SKIP_POST_UPGRADE_PHASE needs UPGRADE_MODE online or offline (there is no post-upgrade phase otherwise)'
+                    }
 
                     // Shared by deploy.sh and upgrade.sh (which freshly installs spare and swapped-out nodes)
                     def provisionCreds = [
@@ -187,7 +215,9 @@ pipeline {
                     ]
 
                     withCredentials(provisionCreds) {
-                        if (!params.SKIP_INSTALL) {
+                        if (skipPreUpgrade) {
+                            echo ">>> Skipping deploy/install step: SKIP_PRE_UPGRADE_SETUP_PHASE upgrades the existing cluster"
+                        } else if (!params.SKIP_INSTALL) {
                             echo ">>> Starting Couchbase deployment..."
                             dir('/root/sequoia-provision') {
                                 sh """
@@ -260,6 +290,14 @@ pipeline {
                         echo ">>> DOCKER_CREDS_ID not set - reusing existing login at ${dockerCfgDir}"
                     }
 
+                    // The version the cluster runs before the upgrade (UPGRADE_SOURCE_VERSION for the test YAMLs).
+                    // An existing cluster's comes from its own REST API, not from CB_VERSION.
+                    def sourceVersion = params.CB_VERSION
+                    if (skipPreUpgrade) {
+                        sourceVersion = existingClusterVersion()
+                        currentBuild.description = "Existing cluster: ${sourceVersion} | Component: ${params.COMPONENT} | VM: ${env.VM_NAME} | IP: ${env.SLAVE_IP}"
+                    }
+
                     // An upgrade run's pre and post tests must each run exactly once (a second cycle would redo the
                     // capture or repeat the post-upgrade rebalances), so REPEAT only applies when UPGRADE_MODE=none.
                     def repeat = params.UPGRADE_MODE == 'none' ? params.REPEAT : '0'
@@ -283,7 +321,7 @@ pipeline {
                             // template. Other test knobs (e.g. ENABLE_SHARD_AFFINITY) are supplied via TEST_ENV (appended below).
                             withEnv(["DOCKER_CONFIG=${dockerCfgDir}", "UPGRADE_MODE=${params.UPGRADE_MODE}",
                                      "UPGRADE_DEPTH=${params.UPGRADE_DEPTH ?: 'full'}",
-                                     "UPGRADE_SOURCE_VERSION=${params.CB_VERSION}"] + testEnv) {
+                                     "UPGRADE_SOURCE_VERSION=${sourceVersion}"] + testEnv) {
                                 sh """
                                     ./sequoia \
                                         -client ${env.SLAVE_IP}:2375 \
@@ -319,6 +357,7 @@ pipeline {
                     // deploy.sh writes the pool's master_node=true host first into provider.yaml, and
                     // sequoia treats the first entry as its orchestrator (lib/template.go Orchestrator),
                     // so that IP is the cluster identity both jobs agree on.
+                    def startEagleEye = null
                     if (params.START_EAGLE_EYE) {
                         // Deliberately not a build parameter: the same requests carry the
                         // jenkins_qe_infra_user credentials, and curl applies them to whatever host
@@ -447,13 +486,12 @@ pipeline {
                             '''
                         }
 
-                        def startEagleEye = {
+                        startEagleEye = { int delayMins ->
                             // ./sequoia holds this stage for the whole DURATION, so eagle eye cannot
                             // simply follow it. Both run as parallel branches on this node, and this
                             // one waits so parsing starts once the cluster is genuinely under load.
-                            // 0 starts eagle eye immediately, for short runs that would
-                            // otherwise finish before the delay is over.
-                            def delayMins = 5
+                            // 0 starts eagle eye immediately (an existing cluster about to be
+                            // upgraded, or a run too short for the delay).
                             if (delayMins > 0) {
                                 echo ">>> Eagle eye starts ${delayMins} minute(s) after the test"
                                 sleep(time: delayMins, unit: 'MINUTES')
@@ -477,10 +515,18 @@ pipeline {
                                 currentBuild.result = 'UNSTABLE'
                             }
                         }
+                    }
 
+                    if (skipPreUpgrade) {
+                        // No pre-upgrade test to run alongside: eagle eye starts now, before the upgrade
+                        echo ">>> Skipping the pre-upgrade test (${params.TEST_FILE}): SKIP_PRE_UPGRADE_SETUP_PHASE"
+                        if (startEagleEye != null) {
+                            startEagleEye(0)
+                        }
+                    } else if (startEagleEye != null) {
                         def branches = [:]
                         branches['sequoia'] = runSequoia
-                        branches['eagle-eye'] = startEagleEye
+                        branches['eagle-eye'] = { startEagleEye(5) }
                         // failFast aborts the eagle eye branch if the test dies during the delay,
                         // so nothing is pointed at a cluster that is no longer running a test. It
                         // cannot fire the other way: startEagleEye swallows its own failures.
@@ -523,7 +569,15 @@ pipeline {
                         }
                         echo ">>> Upgrade completed; refreshing provider file with post-upgrade membership"
                         sh "cp /root/sequoia-provision/provider.yaml /opt/godev/src/github.com/couchbaselabs/sequoia/providers/file/provider.yml"
-                        runSequoiaWith(params.POST_UPGRADE_TEST_FILE, params.UPGRADE_CB_VERSION, true, params.SKIP_CLEANUP, params.SKIP_TEARDOWN)
+                        if (params.SKIP_POST_UPGRADE_PHASE) {
+                            echo ">>> Skipping the post-upgrade test (${params.POST_UPGRADE_TEST_FILE}): SKIP_POST_UPGRADE_PHASE"
+                            if (!skipPreUpgrade) {
+                                echo ">>> NOTE: the pre-upgrade test's background workload containers are still running " +
+                                     "(the post-upgrade test normally removes them)"
+                            }
+                        } else {
+                            runSequoiaWith(params.POST_UPGRADE_TEST_FILE, params.UPGRADE_CB_VERSION, true, params.SKIP_CLEANUP, params.SKIP_TEARDOWN)
+                        }
                     }
                 }
             }
@@ -531,30 +585,137 @@ pipeline {
     }
 }
 
-// Parse TEST_ENV (a YAML or JSON map of extra KEY: value environment for the test YAMLs) into a list of
+// Version (x.y.z) the existing cluster runs, for SKIP_PRE_UPGRADE_SETUP_PHASE: read from /pools/default on the first
+// provider.yaml host (the cluster master, as for upgrade.sh), with upgrade.sh's REST defaults. A mixed cluster (an
+// earlier upgrade stopped halfway) reports its lowest version; a cluster already on the target is refused.
+def existingClusterVersion() {
+    def out = ''
+    try {
+        out = sh(returnStdout: true, script: '''#!/bin/bash
+            set -eo pipefail
+            MASTER=$(grep -m1 -E '^[0-9]+[.][0-9]+[.][0-9]+[.][0-9]+' /root/sequoia-provision/provider.yaml | tr -d '[:space:]')
+            echo ">>> Reading the existing cluster's version from $MASTER" >&2
+            curl -sS -f --connect-timeout 15 --max-time 60 -u "Administrator:${CB_REST_PASSWORD:-password}" \
+                "http://$MASTER:8091/pools/default" \
+                | jq -r '.nodes[] | select(.clusterMembership == "active") | .version' \
+                | sed -E 's/-(enterprise|community|columnar)$//' | sort -uV
+        ''').trim()
+    } catch (Exception e) {
+        error "SKIP_PRE_UPGRADE_SETUP_PHASE: cannot read the cluster version from the first host in provider.yaml " +
+              "(${e.message}). Is the cluster up, and is provider.yaml from this cluster?"
+    }
+    def versions = out ? out.split('\n') : []
+    if (versions.length == 0) {
+        error 'SKIP_PRE_UPGRADE_SETUP_PHASE: the cluster reports no active nodes'
+    }
+    echo ">>> Existing cluster versions: ${versions.join(', ')}"
+    if (versions.length > 1) {
+        echo ">>> WARNING: mixed-version cluster; using the lowest (${versions[0]}) as the source version"
+    }
+    def version = versions[0].split('-')[0]
+    def target = params.UPGRADE_CB_VERSION.trim()
+    if (versions.length == 1 && version == target &&
+        (!params.UPGRADE_CB_BUILD?.trim() || versions[0] == "${target}-${params.UPGRADE_CB_BUILD.trim()}")) {
+        error "SKIP_PRE_UPGRADE_SETUP_PHASE: the cluster is already on ${versions[0]}, the upgrade target"
+    }
+    return version
+}
+
+// The JSON object as a plain map. JsonSlurper is the parser the sandbox allows without approval (JsonSlurperClassic is
+// not), but its maps are not serializable, so they must not leave this @NonCPS method; a nested one becomes [:].
+@NonCPS
+def readJsonMap(String text) {
+    def json = new groovy.json.JsonSlurper().parseText(text)
+    def plain = [:]
+    for (name in new ArrayList(json.keySet())) {
+        def item = json[name]
+        plain[name] = (item instanceof Map || item instanceof List) ? [:] : item
+    }
+    return plain
+}
+
+// Read TEST_ENV into a [KEY: value] map of strings ([:] when it is empty): one "KEY: value" per line (YAML style, with
+// optional quotes and # comments) or a flat JSON object. Parsed here rather than with readYaml, which needs the
+// Pipeline Utility Steps plugin. The values become environment variables, so nested maps and lists are rejected.
+// Keep the copies in Jenkinsfile and Jenkinsfile_upgrade_series the same.
+def parseTestEnv() {
+    def raw = (params.TEST_ENV ?: '').trim()
+    def result = [:]
+    if (!raw) {
+        return result
+    }
+    if (raw.startsWith('{')) {
+        def json = null
+        try {
+            json = readJsonMap(raw)
+        } catch (Exception e) {
+            error "TEST_ENV is not valid JSON: ${e.message}"
+        }
+        def names = new ArrayList(json.keySet())
+        for (int i = 0; i < names.size(); i++) {
+            def item = json[names[i]]
+            if (item instanceof Map) {
+                error "TEST_ENV '${names[i]}' must be a single value, not a map or list"
+            }
+            result[names[i].trim()] = (item == null) ? '' : item.toString()
+        }
+        return result
+    }
+    def lines = raw.replace('\r', '').split('\n') as List
+    for (int i = 0; i < lines.size(); i++) {
+        def line = lines[i].trim()
+        if (!line || line.startsWith('#') || line == '---') {
+            continue
+        }
+        def colon = line.indexOf(':')
+        // The first line lost its indentation to raw.trim(), so any indented line is a nested value
+        if (colon < 1 || line.startsWith('- ') || lines[i].startsWith(' ') || lines[i].startsWith('\t') ||
+            (colon + 1 < line.length() && line.substring(colon + 1, colon + 2).trim())) {
+            error "TEST_ENV line '${line}' is not 'KEY: value' (one per line, not indented, with a space after the colon)"
+        }
+        def key = line.substring(0, colon).trim()
+        def value = line.substring(colon + 1).trim()
+        def quote = value ? value.substring(0, 1) : ''
+        if (quote == '"' || quote == "'") {
+            def end = value.indexOf(quote, 1)
+            def rest = (end < 0) ? 'unclosed' : value.substring(end + 1).trim()
+            if (rest && !rest.startsWith('#')) {
+                error "TEST_ENV line '${line}' has an unclosed quote or text after the closing quote"
+            }
+            value = value.substring(1, end)
+        } else {
+            def comment = value.startsWith('#') ? 0 : value.indexOf(' #')
+            if (comment >= 0) {
+                value = value.substring(0, comment).trim()
+            }
+            if (value.startsWith('[') || value.startsWith('{') || value.startsWith('|') || value.startsWith('>')) {
+                error "TEST_ENV '${key}' must be a single value, not a map, list or block (quote it if it is plain text)"
+            }
+            // As YAML reads them: True/TRUE are true, null is empty
+            if (['true', 'false'].contains(value.toLowerCase())) {
+                value = value.toLowerCase()
+            } else if (['null', '~'].contains(value)) {
+                value = ''
+            }
+        }
+        result[key] = value
+    }
+    return result
+}
+
+// TEST_ENV (extra KEY: value environment for the test YAMLs, see parseTestEnv) as a list of
 // "KEY=value" strings for withEnv. Keys must be valid environment variable names, and keys the pipeline
 // manages itself are rejected so a free-form override can't silently change pipeline behavior. Returns []
-// when TEST_ENV is empty. Needs the Pipeline Utility Steps plugin (readYaml), which also parses JSON.
+// when TEST_ENV is empty.
 def testEnvEntries() {
-    def raw = (params.TEST_ENV ?: '').trim()
-    if (!raw) {
-        return []
-    }
-    def parsed
-    try {
-        parsed = readYaml(text: raw)
-    } catch (Exception e) {
-        error "TEST_ENV is not valid YAML/JSON: ${e.message}"
-    }
-    if (!(parsed instanceof Map)) {
-        error "TEST_ENV must be a map of KEY: value (e.g. 'GSI_BHIVE: true'); got ${parsed?.getClass()?.simpleName}"
-    }
+    def parsed = parseTestEnv()
     def reserved = ['DOCKER_CONFIG', 'UPGRADE_MODE', 'UPGRADE_DEPTH',
                     'UPGRADE_SOURCE_VERSION', 'UPGRADE_CB_VERSION', 'UPGRADE_CB_BUILD', 'UPGRADE_CB_INSTALL_URL',
                     'UPGRADE_SPARE_HOSTS', 'UPGRADE_SWAP_SEED']
     def entries = []
-    parsed.each { k, v ->
-        def key = k?.toString()?.trim()
+    def names = new ArrayList(parsed.keySet())
+    for (int i = 0; i < names.size(); i++) {
+        def key = names[i]
         if (!key) {
             error "TEST_ENV has an entry with an empty key"
         }
@@ -564,7 +725,7 @@ def testEnvEntries() {
         if (reserved.contains(key)) {
             error "TEST_ENV may not set '${key}': it is pipeline-managed, use its own parameter"
         }
-        entries << "${key}=${v == null ? '' : v}"
+        entries << "${key}=${parsed[key]}".toString()
     }
     return entries
 }

@@ -5,7 +5,9 @@
 // 7.6.12-6501 -> 8.5.0, then 8.0.0-3777 -> 8.5.0.
 // UPGRADE_SOURCE_VERSIONS defaults to ALL: every GA minor version of SOURCE_RELEASE_LINES (7.2, 7.6, 8.0), listed at
 // run time from the releases server by list_source_versions.sh (one path per version, so ALL is many hours).
-// ALL_LATEST_MINOR_VERSIONS is the quick first run: only the newest GA version of each of those lines (today 7.2.9, 7.6.12, 8.0.3).
+// ALL_LATEST_MINOR_VERSIONS is the quick first run: only the newest GA version of each of those lines (today 7.2.9, 7.6.13, 8.0.4).
+// SKIP_PRE_UPGRADE_SETUP_PHASE instead runs one path that upgrades the cluster already on COMPONENT (no install,
+// no pre-upgrade test).
 pipeline {
     agent none
 
@@ -31,6 +33,13 @@ pipeline {
                description: 'Versions to leave out of the list above, e.g. "7.2.0, 7.6.0"')
         string(name: 'RELEASES_URL', defaultValue: 'http://172.23.126.166/builds/releases',
                description: 'Releases server the GA versions and their build numbers are read from')
+        booleanParam(name: 'SKIP_PRE_UPGRADE_SETUP_PHASE', defaultValue: false,
+                     description: 'Upgrade the cluster already running on COMPONENT instead of installing each source version: ' +
+                                  'runs a single path (upgrade.sh, then POST_UPGRADE_TEST_FILE) with no install and no ' +
+                                  'pre-upgrade test. UPGRADE_SOURCE_VERSIONS, SOURCE_RELEASE_LINES and EXCLUDE_SOURCE_VERSIONS ' +
+                                  'are ignored; the source version is read from the cluster. See the downstream job parameter.')
+        booleanParam(name: 'SKIP_POST_UPGRADE_PHASE', defaultValue: false,
+                     description: 'Every path stops after upgrade.sh (POST_UPGRADE_TEST_FILE is not run). See the downstream job parameter.')
         choice(name: 'UPGRADE_MODE', choices: ['online', 'offline'], description: 'Upgrade mode for every path')
         choice(name: 'UPGRADE_DEPTH', choices: ['full', 'quick'],
                description: 'Test depth for every path. full: everything. quick: skips plasma holes, BHIVE churn/recall, the post-upgrade rebalances and the long query suite (setup, upgrade and post-upgrade validations only)')
@@ -68,7 +77,16 @@ pipeline {
         stage('Upgrade paths') {
             steps {
                 script {
-                    def sources = resolveSources()
+                    // An existing cluster is one path from whatever it runs now: nothing to list or install
+                    def skipPreUpgrade = params.SKIP_PRE_UPGRADE_SETUP_PHASE
+                    def sources = []
+                    if (skipPreUpgrade) {
+                        echo '>>> SKIP_PRE_UPGRADE_SETUP_PHASE: one path upgrading the existing cluster ' +
+                             '(UPGRADE_SOURCE_VERSIONS is ignored; the source version is read from the cluster)'
+                        sources << [version: '', build: '', label: 'existing cluster']
+                    } else {
+                        sources = resolveSources()
+                    }
                     if (!params.UPGRADE_CB_VERSION?.trim() || !(params.UPGRADE_CB_BUILD?.trim() || params.UPGRADE_CB_INSTALL_URL?.trim())) {
                         error 'UPGRADE_CB_VERSION and UPGRADE_CB_BUILD (or UPGRADE_CB_INSTALL_URL) are required'
                     }
@@ -88,7 +106,9 @@ pipeline {
 
                     def paths = []
                     for (int i = 0; i < sources.size(); i++) {
-                        paths << [label: "${sources[i].label} -> ${target}", source: sources[i].label, result: 'NOT_RUN',
+                        // source '' = unknown up front (existing cluster): the report skips the before-version check
+                        paths << [label: "${sources[i].label} -> ${target}", source: skipPreUpgrade ? '' : sources[i].label,
+                                  result: 'NOT_RUN',
                                   url: '', run: null]
                     }
                     try {
@@ -99,7 +119,9 @@ pipeline {
                                 echo ">>> Upgrade path ${i + 1}/${sources.size()}: ${path.label} (${params.UPGRADE_MODE})"
                                 def b = build(job: params.DOWNSTREAM_JOB, wait: true, propagate: false, parameters: [
                                     string(name: 'COMPONENT', value: params.COMPONENT),
-                                    booleanParam(name: 'SKIP_INSTALL', value: false),
+                                    booleanParam(name: 'SKIP_INSTALL', value: skipPreUpgrade),
+                                    booleanParam(name: 'SKIP_PRE_UPGRADE_SETUP_PHASE', value: skipPreUpgrade),
+                                    booleanParam(name: 'SKIP_POST_UPGRADE_PHASE', value: params.SKIP_POST_UPGRADE_PHASE),
                                     string(name: 'CB_VERSION', value: src.version),
                                     string(name: 'CB_BUILD', value: src.build),
                                     string(name: 'CB_INSTALL_URL', value: ''),
@@ -130,7 +152,12 @@ pipeline {
                                 // the series on that verdict, not just the build result.
                                 def v = evaluatePath(path, target)
                                 echo ">>> ${path.label}: build ${path.result}, verdict ${v} (${path.url})"
-                                if (v != 'PASSED') {
+                                if (path.parsed == null && path.result == 'SUCCESS') {
+                                    // Console not readable controller-side (getRawBuild not approved): the
+                                    // Report stage reads it via curl and fails the series then if it must.
+                                    // unstable() here would leave the build yellow even on a PASSED report.
+                                    echo ">>> ${path.label}: verdict deferred to the Report stage"
+                                } else if (v != 'PASSED') {
                                     unstable("${path.label}: ${v} (build ${path.result})")
                                 }
                             }
@@ -275,27 +302,98 @@ def parseSources(String text) {
     return sources
 }
 
+// The JSON object as a plain map. JsonSlurper is the parser the sandbox allows without approval (JsonSlurperClassic is
+// not), but its maps are not serializable, so they must not leave this @NonCPS method; a nested one becomes [:].
+@NonCPS
+def readJsonMap(String text) {
+    def json = new groovy.json.JsonSlurper().parseText(text)
+    def plain = [:]
+    for (name in new ArrayList(json.keySet())) {
+        def item = json[name]
+        plain[name] = (item instanceof Map || item instanceof List) ? [:] : item
+    }
+    return plain
+}
+
+// Read TEST_ENV into a [KEY: value] map of strings ([:] when it is empty): one "KEY: value" per line (YAML style, with
+// optional quotes and # comments) or a flat JSON object. Parsed here rather than with readYaml, which needs the
+// Pipeline Utility Steps plugin. The values become environment variables, so nested maps and lists are rejected.
+// Keep the copies in Jenkinsfile and Jenkinsfile_upgrade_series the same.
+def parseTestEnv() {
+    def raw = (params.TEST_ENV ?: '').trim()
+    def result = [:]
+    if (!raw) {
+        return result
+    }
+    if (raw.startsWith('{')) {
+        def json = null
+        try {
+            json = readJsonMap(raw)
+        } catch (Exception e) {
+            error "TEST_ENV is not valid JSON: ${e.message}"
+        }
+        def names = new ArrayList(json.keySet())
+        for (int i = 0; i < names.size(); i++) {
+            def item = json[names[i]]
+            if (item instanceof Map) {
+                error "TEST_ENV '${names[i]}' must be a single value, not a map or list"
+            }
+            result[names[i].trim()] = (item == null) ? '' : item.toString()
+        }
+        return result
+    }
+    def lines = raw.replace('\r', '').split('\n') as List
+    for (int i = 0; i < lines.size(); i++) {
+        def line = lines[i].trim()
+        if (!line || line.startsWith('#') || line == '---') {
+            continue
+        }
+        def colon = line.indexOf(':')
+        // The first line lost its indentation to raw.trim(), so any indented line is a nested value
+        if (colon < 1 || line.startsWith('- ') || lines[i].startsWith(' ') || lines[i].startsWith('\t') ||
+            (colon + 1 < line.length() && line.substring(colon + 1, colon + 2).trim())) {
+            error "TEST_ENV line '${line}' is not 'KEY: value' (one per line, not indented, with a space after the colon)"
+        }
+        def key = line.substring(0, colon).trim()
+        def value = line.substring(colon + 1).trim()
+        def quote = value ? value.substring(0, 1) : ''
+        if (quote == '"' || quote == "'") {
+            def end = value.indexOf(quote, 1)
+            def rest = (end < 0) ? 'unclosed' : value.substring(end + 1).trim()
+            if (rest && !rest.startsWith('#')) {
+                error "TEST_ENV line '${line}' has an unclosed quote or text after the closing quote"
+            }
+            value = value.substring(1, end)
+        } else {
+            def comment = value.startsWith('#') ? 0 : value.indexOf(' #')
+            if (comment >= 0) {
+                value = value.substring(0, comment).trim()
+            }
+            if (value.startsWith('[') || value.startsWith('{') || value.startsWith('|') || value.startsWith('>')) {
+                error "TEST_ENV '${key}' must be a single value, not a map, list or block (quote it if it is plain text)"
+            }
+            // As YAML reads them: True/TRUE are true, null is empty
+            if (['true', 'false'].contains(value.toLowerCase())) {
+                value = value.toLowerCase()
+            } else if (['null', '~'].contains(value)) {
+                value = ''
+            }
+        }
+        result[key] = value
+    }
+    return result
+}
+
 // Parse-and-validate TEST_ENV (forwarded unchanged to every downstream build) so the series stops on a bad
 // value instead of launching paths that each fail the same way. Mirrors the downstream job's rules.
 def validateTestEnv() {
-    def raw = (params.TEST_ENV ?: '').trim()
-    if (!raw) {
-        return
-    }
-    def parsed
-    try {
-        parsed = readYaml(text: raw)
-    } catch (Exception e) {
-        error "TEST_ENV is not valid YAML/JSON: ${e.message}"
-    }
-    if (!(parsed instanceof Map)) {
-        error "TEST_ENV must be a map of KEY: value (e.g. 'GSI_BHIVE: true'); got ${parsed?.getClass()?.simpleName}"
-    }
+    def parsed = parseTestEnv()
     def reserved = ['DOCKER_CONFIG', 'UPGRADE_MODE', 'UPGRADE_DEPTH',
                     'UPGRADE_SOURCE_VERSION', 'UPGRADE_CB_VERSION', 'UPGRADE_CB_BUILD', 'UPGRADE_CB_INSTALL_URL',
                     'UPGRADE_SPARE_HOSTS', 'UPGRADE_SWAP_SEED']
-    parsed.each { k, v ->
-        def key = k?.toString()?.trim()
+    def names = new ArrayList(parsed.keySet())
+    for (int i = 0; i < names.size(); i++) {
+        def key = names[i]
         if (!key || !(key ==~ /[A-Za-z_][A-Za-z0-9_]*/)) {
             error "TEST_ENV key '${key}' is not a valid environment variable name"
         }
@@ -308,17 +406,7 @@ def validateTestEnv() {
 // True when TEST_ENV sets key to the given value. Used only for the build description label (e.g. shard
 // affinity); the value itself is forwarded to the paths through the TEST_ENV text parameter unchanged.
 def testEnvHas(String key, String val) {
-    def raw = (params.TEST_ENV ?: '').trim()
-    if (!raw) {
-        return false
-    }
-    def parsed
-    try {
-        parsed = readYaml(text: raw)
-    } catch (Exception e) {
-        return false
-    }
-    return (parsed instanceof Map) && (parsed[key]?.toString()?.trim() == val)
+    return parseTestEnv()[key] == val
 }
 
 
@@ -330,7 +418,7 @@ def testEnvHas(String key, String val) {
 // runs on an agent, still resolves it via the curl fallback. The parsed data is cached on the path so the
 // Report stage does not read the log twice.
 def evaluatePath(Map path, String target) {
-    def report = [result: path.result, source: path.source, target: target, readError: '']
+    def report = [result: path.result, source: path.source, target: target, readError: '', noTests: noTestsRun()]
     if (path.run && path.result == 'SUCCESS') {
         def parsed = parseRun(path.run)
         if (parsed != null) {
@@ -354,7 +442,7 @@ def buildReport(List paths, String target) {
             for (int i = 0; i < paths.size(); i++) {
                 def path = paths[i]
                 def report = [label: path.label, source: path.source, target: target, result: path.result,
-                              url: path.url, readError: '']
+                              url: path.url, readError: '', noTests: noTestsRun()]
                 if (path.run) {
                     // Reuse what the launch loop already parsed; otherwise stream the log from Jenkins, and
                     // only then fall back to the downloaded consoleText file.
@@ -365,7 +453,7 @@ def buildReport(List paths, String target) {
                     if (parsed == null) {
                         def text = fetchConsole(path.url, "console_${i + 1}.txt")
                         if (text != null) {
-                            parsed = parseConsole(new StringReader(text))
+                            parsed = parseConsole(text)
                         }
                     }
                     if (parsed == null) {
@@ -465,8 +553,11 @@ def fetchConsole(String buildUrl, String file) {
 // Phases follow the downstream Jenkinsfile's own markers; tool lines are the gsi_query_upgrade Checks output
 // ("INFO [action] passed with N warning(s)", "WARNING|ERROR [action] msg", "action: N failure(s)"), container
 // errors are sequoia's "Error occurred on container - image:[args]" (+ "expected error occurred" for expect_error).
+// source is a Reader (the streamed log from parseRun) or the String fetchConsole downloaded. A String is split
+// rather than read through eachLine: the sandbox rejects DefaultGroovyMethods.eachLine(Reader, Closure) unless an
+// admin approves it, while String.split is allowed, so the downloaded-console fallback works with no approval.
 @NonCPS
-def parseConsole(Reader reader) {
+def parseConsole(source) {
     def phase = 'setup'
     def actions = [:]          // "phase|action" -> [phase, action, passed, warnings (set), errors (set), failed]
     def containers = []        // [phase, image, action, expected, usage, detail]
@@ -487,9 +578,8 @@ def parseConsole(Reader reader) {
     def toolLine = ~/(\d{4}-\d\d-\d\d \d\d:\d\d:\d\d,\d+) (INFO|WARNING|ERROR) \[([a-z_]+)\] (.*)/
     def failureLine = ~/\b([a-z_]+): (\d+) failure\(s\)/
     def containerLine = ~/Error occurred on container - ([^:\[]+(?::[^:\[]+)?):\[(.*?)\]?$/
-    // Stream the log line by line (the downstream console can be hundreds of MB): never hold the whole
-    // log, nor a split-out array of all its lines, in memory at once.
-    reader.eachLine { raw ->
+    // Called once per log line; a return inside it skips to the next line.
+    def handleLine = { raw ->
         def line = raw.replace('\r', '')
         if (line.contains('>>> Starting Couchbase deployment')) {
             phase = 'install'
@@ -615,6 +705,15 @@ def parseConsole(Reader reader) {
             }
         }
     }
+    if (source instanceof String) {
+        // Downloaded fallback, already capped by consoleWithinLimit (FALLBACK_MAX_MB)
+        for (raw in source.split('\n')) {
+            handleLine(raw)
+        }
+    } else {
+        // Streamed log (can be hundreds of MB): read line by line, never holding the whole log in memory
+        source.eachLine(handleLine)
+    }
     def list = []
     for (a in actions.values()) {
         list << [phase: a.phase, action: a.action, passed: a.passed, warnings: new ArrayList(a.warnings),
@@ -710,7 +809,7 @@ def upgradeProblems(Map r) {
     }
     def wrongBefore = [:]      // version -> hosts
     for (m in u.before) {
-        if (m.version != r.source) {
+        if (r.source && m.version != r.source) {
             wrongBefore[m.version] = (wrongBefore[m.version] ?: []) + [m.host]
         }
     }
@@ -753,8 +852,14 @@ def verdict(Map r) {
             return 'FAILED'
         }
     }
-    // No tool output at all: sequoia LOG_LEVEL below 2 hides container output, so nothing was verified
-    return r.actions ? 'PASSED' : 'UNKNOWN'
+    // No tool output at all: sequoia LOG_LEVEL below 2 hides container output, so nothing was verified. When both
+    // test phases were skipped on purpose the path is the upgrade alone, judged by upgradeProblems above.
+    return (r.actions || r.noTests) ? 'PASSED' : 'UNKNOWN'
+}
+
+// Both sequoia runs skipped (SKIP_PRE_UPGRADE_SETUP_PHASE + SKIP_POST_UPGRADE_PHASE): a path is only the upgrade
+def noTestsRun() {
+    return params.SKIP_PRE_UPGRADE_SETUP_PHASE && params.SKIP_POST_UPGRADE_PHASE
 }
 
 @NonCPS
@@ -809,7 +914,8 @@ def renderHtml(List reports, String target, Map meta) {
             continue
         }
         if (!r.actions) {
-            h.append("<p>No tool check output in the console (sequoia LOG_LEVEL must be 2 or higher).</p>\n")
+            h.append(r.noTests ? "<p>Upgrade only: the pre- and post-upgrade tests were skipped.</p>\n" :
+                                 "<p>No tool check output in the console (sequoia LOG_LEVEL must be 2 or higher).</p>\n")
         }
         def u = r.upgrade ?: [:]
         h.append("<p><b>Versions:</b> ${esc(u.before ? versions(u.before) : r.source)} &rarr; ")
