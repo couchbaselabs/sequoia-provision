@@ -621,30 +621,101 @@ def existingClusterVersion() {
     return version
 }
 
-// Parse TEST_ENV (a YAML or JSON map of extra KEY: value environment for the test YAMLs) into a list of
+// The JSON object as a plain map. JsonSlurper is the parser the sandbox allows without approval (JsonSlurperClassic is
+// not), but its maps are not serializable, so they must not leave this @NonCPS method; a nested one becomes [:].
+@NonCPS
+def readJsonMap(String text) {
+    def json = new groovy.json.JsonSlurper().parseText(text)
+    def plain = [:]
+    for (name in new ArrayList(json.keySet())) {
+        def item = json[name]
+        plain[name] = (item instanceof Map || item instanceof List) ? [:] : item
+    }
+    return plain
+}
+
+// Read TEST_ENV into a [KEY: value] map of strings ([:] when it is empty): one "KEY: value" per line (YAML style, with
+// optional quotes and # comments) or a flat JSON object. Parsed here rather than with readYaml, which needs the
+// Pipeline Utility Steps plugin. The values become environment variables, so nested maps and lists are rejected.
+// Keep the copies in Jenkinsfile and Jenkinsfile_upgrade_series the same.
+def parseTestEnv() {
+    def raw = (params.TEST_ENV ?: '').trim()
+    def result = [:]
+    if (!raw) {
+        return result
+    }
+    if (raw.startsWith('{')) {
+        def json = null
+        try {
+            json = readJsonMap(raw)
+        } catch (Exception e) {
+            error "TEST_ENV is not valid JSON: ${e.message}"
+        }
+        def names = new ArrayList(json.keySet())
+        for (int i = 0; i < names.size(); i++) {
+            def item = json[names[i]]
+            if (item instanceof Map) {
+                error "TEST_ENV '${names[i]}' must be a single value, not a map or list"
+            }
+            result[names[i].trim()] = (item == null) ? '' : item.toString()
+        }
+        return result
+    }
+    def lines = raw.replace('\r', '').split('\n') as List
+    for (int i = 0; i < lines.size(); i++) {
+        def line = lines[i].trim()
+        if (!line || line.startsWith('#') || line == '---') {
+            continue
+        }
+        def colon = line.indexOf(':')
+        // The first line lost its indentation to raw.trim(), so any indented line is a nested value
+        if (colon < 1 || line.startsWith('- ') || lines[i].startsWith(' ') || lines[i].startsWith('\t') ||
+            (colon + 1 < line.length() && line.substring(colon + 1, colon + 2).trim())) {
+            error "TEST_ENV line '${line}' is not 'KEY: value' (one per line, not indented, with a space after the colon)"
+        }
+        def key = line.substring(0, colon).trim()
+        def value = line.substring(colon + 1).trim()
+        def quote = value ? value.substring(0, 1) : ''
+        if (quote == '"' || quote == "'") {
+            def end = value.indexOf(quote, 1)
+            def rest = (end < 0) ? 'unclosed' : value.substring(end + 1).trim()
+            if (rest && !rest.startsWith('#')) {
+                error "TEST_ENV line '${line}' has an unclosed quote or text after the closing quote"
+            }
+            value = value.substring(1, end)
+        } else {
+            def comment = value.startsWith('#') ? 0 : value.indexOf(' #')
+            if (comment >= 0) {
+                value = value.substring(0, comment).trim()
+            }
+            if (value.startsWith('[') || value.startsWith('{') || value.startsWith('|') || value.startsWith('>')) {
+                error "TEST_ENV '${key}' must be a single value, not a map, list or block (quote it if it is plain text)"
+            }
+            // As YAML reads them: True/TRUE are true, null is empty
+            if (['true', 'false'].contains(value.toLowerCase())) {
+                value = value.toLowerCase()
+            } else if (['null', '~'].contains(value)) {
+                value = ''
+            }
+        }
+        result[key] = value
+    }
+    return result
+}
+
+// TEST_ENV (extra KEY: value environment for the test YAMLs, see parseTestEnv) as a list of
 // "KEY=value" strings for withEnv. Keys must be valid environment variable names, and keys the pipeline
 // manages itself are rejected so a free-form override can't silently change pipeline behavior. Returns []
-// when TEST_ENV is empty. Needs the Pipeline Utility Steps plugin (readYaml), which also parses JSON.
+// when TEST_ENV is empty.
 def testEnvEntries() {
-    def raw = (params.TEST_ENV ?: '').trim()
-    if (!raw) {
-        return []
-    }
-    def parsed
-    try {
-        parsed = readYaml(text: raw)
-    } catch (Exception e) {
-        error "TEST_ENV is not valid YAML/JSON: ${e.message}"
-    }
-    if (!(parsed instanceof Map)) {
-        error "TEST_ENV must be a map of KEY: value (e.g. 'GSI_BHIVE: true'); got ${parsed?.getClass()?.simpleName}"
-    }
+    def parsed = parseTestEnv()
     def reserved = ['DOCKER_CONFIG', 'UPGRADE_MODE', 'UPGRADE_DEPTH',
                     'UPGRADE_SOURCE_VERSION', 'UPGRADE_CB_VERSION', 'UPGRADE_CB_BUILD', 'UPGRADE_CB_INSTALL_URL',
                     'UPGRADE_SPARE_HOSTS', 'UPGRADE_SWAP_SEED']
     def entries = []
-    parsed.each { k, v ->
-        def key = k?.toString()?.trim()
+    def names = new ArrayList(parsed.keySet())
+    for (int i = 0; i < names.size(); i++) {
+        def key = names[i]
         if (!key) {
             error "TEST_ENV has an entry with an empty key"
         }
@@ -654,7 +725,7 @@ def testEnvEntries() {
         if (reserved.contains(key)) {
             error "TEST_ENV may not set '${key}': it is pipeline-managed, use its own parameter"
         }
-        entries << "${key}=${v == null ? '' : v}"
+        entries << "${key}=${parsed[key]}".toString()
     }
     return entries
 }

@@ -479,7 +479,8 @@ one next to the test that introduces it. For example, GSI shard affinity (online
 gates. Keys must be valid environment-variable names, and pipeline-managed variables — `UPGRADE_MODE`,
 `UPGRADE_DEPTH`, `UPGRADE_SOURCE_VERSION`, and the `UPGRADE_CB_*` / `UPGRADE_SPARE_HOSTS` /
 `UPGRADE_SWAP_SEED` set — are rejected (use their own parameters). A malformed `TEST_ENV` fails the build
-up front.
+up front. The pipelines parse it themselves (no Jenkins plugin needed): one `KEY: value` per line, with
+optional quotes and `#` comments, or a flat JSON object. Nested maps and lists are rejected.
 
 ### Upgrade series (`Jenkinsfile_upgrade_series`)
 
